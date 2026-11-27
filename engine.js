@@ -1,4 +1,5 @@
 // 由 engine.ts 生成（去掉类型标注）
+import { randomInt } from "node:crypto";
                                                                                               
                                                                                                                                                                                                                                                            
                                                                                                                                                                                                                                                                                                                                                     
@@ -76,7 +77,8 @@ export function nextSeat(g      , from        , pred                        )   
 }
 const live = (p        ) => !p.out;
 const canAct = (p        ) => !p.out && !p.folded && !p.allIn;
-function shuffled()           { const d = Array.from({ length: 52 }, (_, i) => i); for (let i = 51; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [d[i], d[j]] = [d[j], d[i]]; } return d; }
+// 洗牌用加密安全随机数（crypto.randomInt，无偏），玩家无法从看到的牌推算后面的牌
+function shuffled()           { const d = Array.from({ length: 52 }, (_, i) => i); for (let i = 51; i > 0; i--) { const j = randomInt(i + 1); [d[i], d[j]] = [d[j], d[i]]; } return d; }
 function put(g      , i        , amt        ) { const p = g.players[i]; const a = Math.min(amt, p.chips); p.chips -= a; p.bet += a; p.total += a; if (p.chips === 0) p.allIn = true; return a; }
 export function startHand(g0      , first = false, deck           )       {
   const g = clone(g0);

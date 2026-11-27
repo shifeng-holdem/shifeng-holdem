@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 export type Stage = "setup" | "preflop" | "flop" | "turn" | "river" | "handover" | "gameover";
 export interface Player { id: number; name: string; bot: boolean; sitOut: boolean; chips: number; bet: number; total: number; hole: number[]; folded: boolean; allIn: boolean; out: boolean; acted: boolean; last: string; handName: string; won: number; }
 export interface Game { players: Player[]; deck: number[]; board: number[]; dealer: number; sb: number; bb: number; stage: Stage; current: number; currentBet: number; minRaise: number; log: string[]; handNo: number; showdown: boolean; winners: number[]; sbAmt: number; bbAmt: number; startChips: number; rakePct: number; lastRake: number; }
@@ -75,7 +76,8 @@ export function nextSeat(g: Game, from: number, pred: (p: Player) => boolean): n
 }
 const live = (p: Player) => !p.out;
 const canAct = (p: Player) => !p.out && !p.folded && !p.allIn;
-function shuffled(): number[] { const d = Array.from({ length: 52 }, (_, i) => i); for (let i = 51; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [d[i], d[j]] = [d[j], d[i]]; } return d; }
+// 洗牌用加密安全随机数（crypto.randomInt，无偏），玩家无法从看到的牌推算后面的牌
+function shuffled(): number[] { const d = Array.from({ length: 52 }, (_, i) => i); for (let i = 51; i > 0; i--) { const j = randomInt(i + 1); [d[i], d[j]] = [d[j], d[i]]; } return d; }
 function put(g: Game, i: number, amt: number) { const p = g.players[i]; const a = Math.min(amt, p.chips); p.chips -= a; p.bet += a; p.total += a; if (p.chips === 0) p.allIn = true; return a; }
 export function startHand(g0: Game, first = false, deck?: number[]): Game {
   const g = clone(g0);
