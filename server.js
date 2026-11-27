@@ -124,7 +124,9 @@ export async function createApp(opts = {}) {
   // 登录：同一 IP + 同一用户名 5 分钟内错 8 次锁定（别人从自己的 IP 输错，不会锁住你）；同一 IP 15 分钟内错 30 次也暂停（防撞库）
   const loginFails = counter({ max: opts.loginMaxFails ?? 8, windowMs: opts.loginWindowMs ?? 5 * 60 * 1000, cap: limiterCap });
   const ipFails = counter({ max: opts.ipMaxFails ?? 30, windowMs: opts.ipWindowMs ?? 15 * 60 * 1000, cap: limiterCap });
-  const limiters = [loginFails, ipFails];
+  // 注册：同一 IP 每小时最多 5 次（格式合法的注册请求都算，防批量注册和 bcrypt 占满 CPU）
+  const registers = counter({ max: opts.registerPerHour ?? 5, windowMs: 60 * 60 * 1000, cap: limiterCap });
+  const limiters = [loginFails, ipFails, registers];
   const limitSweeper = setInterval(() => limiters.forEach((l) => l.prune()), 60 * 1000); limitSweeper.unref();
   const adminLower = opts.adminUsername ? String(opts.adminUsername).toLowerCase() : null;
 
@@ -140,6 +142,8 @@ export async function createApp(opts = {}) {
       const username = String(req.body?.username || "").trim(); const password = String(req.body?.password || "");
       if (!NAME_RE.test(username) || username.startsWith("__")) return res.status(400).json({ error: "用户名需 2–16 位，只能用中文、字母、数字或下划线" });
       if (password.length < 6 || password.length > 72) return res.status(400).json({ error: "密码至少 6 位" });
+      if (registers.blocked(clientIp(req))) return res.status(429).json({ error: "注册太频繁，请一小时后再试" });
+      registers.hit(clientIp(req));
       // 邀请码 = 邀请人的玩家 ID。同一 IP 的“自己邀请自己”或同一设备反复注册不发奖励（账号照常注册）
       const ip = req.ip || ""; let invitedBy = null, inviteStatus = null;
       const code = Number(String(req.body?.invite || "").trim());
@@ -862,7 +866,7 @@ export async function createApp(opts = {}) {
     io.close(); if (closeStore) await store.close();
   }
 
-  return { app, server, io, rooms, listRooms, sweep, store, idle, shutdown, houseId, rateLimits: { loginFails, ipFails }, getSettings: () => settings, getBots: () => botCfg,
+  return { app, server, io, rooms, listRooms, sweep, store, idle, shutdown, houseId, rateLimits: { loginFails, ipFails, registers }, getSettings: () => settings, getBots: () => botCfg,
     addBot: (code) => { const r = rooms.get(code); return r ? addBot(r).then((m) => { update(r); return m; }) : null; } }; // addBot 只给测试用，玩家没有任何入口
 }
 

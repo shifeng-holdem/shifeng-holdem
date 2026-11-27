@@ -9,7 +9,9 @@ export async function boot(opts = {}) {
     // 设置 TEST_DATABASE_URL 时用真实 Postgres（每次一个独立 schema），否则用内存存储
     ...(process.env.TEST_DATABASE_URL ? { databaseUrl: process.env.TEST_DATABASE_URL, schema: "t_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8) } : { memory: true }),
     quiet: true, bcryptRounds: 4, botDelay: [5, 15], nextHandDelay: 60000, autoActDelay: 20, listDebounceMs: 10,
-    adminUsername: "boss", adminPassword: "boss-secret", autoBots: false, ...opts,
+    adminUsername: "boss", adminPassword: "boss-secret", autoBots: false,
+    registerPerHour: 1e6, // 测试里同一个本机 IP 要注册很多账号；注册限流单独测
+    ...opts,
   });
   await new Promise((r) => ctx.server.listen(0, r));
   ctx.url = "http://localhost:" + ctx.server.address().port;
