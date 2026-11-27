@@ -65,7 +65,9 @@ export async function createApp(opts = {}) {
   } else if (!opts.quiet) console.warn("⚠️  没有设置 ADMIN_USERNAME / ADMIN_PASSWORD，管理后台暂时无人可以登录。");
 
   const app = express();
-  app.set("trust proxy", opts.trustProxy ?? 1); // Render 前面有一层代理，取真实 IP（用于邀请的简单防刷）
+  // Render 前面有 Cloudflare + Render 负载均衡共 3 层代理，req.ip 取 X-Forwarded-For 从右数第 3 个才是玩家真实 IP
+  // （用于登录/注册限流和邀请防刷）。用固定层数而不是 true，玩家自己伪造的 X-Forwarded-For 不会被采信。可用 TRUST_PROXY 覆盖
+  app.set("trust proxy", opts.trustProxy ?? (process.env.TRUST_PROXY ? Number(process.env.TRUST_PROXY) : 3));
   const json20 = express.json({ limit: "20kb" });
   app.use((req, res, next) => (req.path === "/api/me/avatar" ? next() : json20(req, res, next)));
   app.use(express.static(path.join(__dirname, "public")));
@@ -102,7 +104,29 @@ export async function createApp(opts = {}) {
   const auth = async (req, res, next) => { try { req.user = await userFromToken(bearer(req)); if (!req.user) return res.status(401).json({ error: "请先登录" }); next(); } catch (e) { next(e); } };
   const adminOnly = async (req, res, next) => { try { req.user = await userFromToken(bearer(req)); if (!req.user) return res.status(401).json({ error: "请先登录" }); if (!req.user.isAdmin) return res.status(403).json({ error: "没有管理权限" }); next(); } catch (e) { next(e); } };
   const NAME_RE = /^[A-Za-z0-9_\u4e00-\u9fa5]{2,16}$/;
-  const fails = new Map();
+  // 内存计数器（固定时间窗口）：条目数有上限，过期自动清理，不会被大量请求撑爆内存
+  function counter({ max, windowMs, cap = 10000 }) {
+    const m = new Map();
+    const prune = () => { const now = Date.now(); for (const [k, e] of m) if (now >= e.until) m.delete(k); };
+    const get = (k) => { const e = m.get(k); if (e && Date.now() >= e.until) { m.delete(k); return null; } return e; };
+    return {
+      blocked: (k) => { const e = get(k); return !!e && e.n >= max; },
+      hit: (k) => {
+        const e = get(k); if (e) return ++e.n;
+        if (m.size >= cap) { prune(); while (m.size >= cap) m.delete(m.keys().next().value); } // 满了先清过期的，再丢最旧的
+        m.set(k, { n: 1, until: Date.now() + windowMs }); return 1;
+      },
+      clear: (k) => m.delete(k), prune, size: () => m.size,
+    };
+  }
+  const clientIp = (req) => String(req.ip || req.socket?.remoteAddress || "");
+  const limiterCap = opts.limiterCap ?? 10000;
+  // 登录：同一 IP + 同一用户名 5 分钟内错 8 次锁定（别人从自己的 IP 输错，不会锁住你）；同一 IP 15 分钟内错 30 次也暂停（防撞库）
+  const loginFails = counter({ max: opts.loginMaxFails ?? 8, windowMs: opts.loginWindowMs ?? 5 * 60 * 1000, cap: limiterCap });
+  const ipFails = counter({ max: opts.ipMaxFails ?? 30, windowMs: opts.ipWindowMs ?? 15 * 60 * 1000, cap: limiterCap });
+  const limiters = [loginFails, ipFails];
+  const limitSweeper = setInterval(() => limiters.forEach((l) => l.prune()), 60 * 1000); limitSweeper.unref();
+  const adminLower = opts.adminUsername ? String(opts.adminUsername).toLowerCase() : null;
 
   async function newSession(u) {
     const token = newToken();
@@ -136,14 +160,17 @@ export async function createApp(opts = {}) {
   app.post("/api/login", async (req, res, next) => {
     try {
       const username = String(req.body?.username || "").trim(); const password = String(req.body?.password || "");
-      const key = username.toLowerCase(); const f = fails.get(key);
-      if (f && f.n >= 8 && Date.now() < f.until) return res.status(429).json({ error: "尝试次数过多，请 5 分钟后再试" });
+      // 先校验格式：不合法的用户名直接拒绝，不查库、不计数（避免超长用户名占内存）
+      const lower = username.toLowerCase();
+      if (!username || username.length > 32 || (!NAME_RE.test(username) && lower !== adminLower)) return res.status(401).json({ error: "用户名或密码错误" });
+      const ip = clientIp(req), key = ip + "|" + lower;
+      if (loginFails.blocked(key) || ipFails.blocked(ip)) return res.status(429).json({ error: "尝试次数过多，请稍后再试" });
       const u = await store.getUserByName(username);
       if (!u || u.isHouse || !(await bcrypt.compare(password, u.passHash))) {
-        const n = (f && Date.now() < f.until ? f.n : 0) + 1; fails.set(key, { n, until: Date.now() + 5 * 60 * 1000 });
+        loginFails.hit(key); ipFails.hit(ip);
         return res.status(401).json({ error: "用户名或密码错误" });
       }
-      fails.delete(key);
+      loginFails.clear(key);
       if (u.banned) return res.status(403).json({ error: "账号已被封禁，请联系庄家" });
       if (req.ip) await store.updateUser(u.id, { lastIp: req.ip });
       res.json({ token: await newSession(u), user: publicUser(u) });
@@ -829,13 +856,13 @@ export async function createApp(opts = {}) {
 
   // 部署/重启前把桌上的筹码全部返还到余额
   async function shutdown({ closeStore = true } = {}) {
-    clearInterval(sweeper); clearInterval(botTicker);
+    clearInterval(sweeper); clearInterval(botTicker); clearInterval(limitSweeper);
     for (const room of [...rooms.values()]) closeRoom(room, "服务器维护，筹码已返还到余额");
     await idle();
     io.close(); if (closeStore) await store.close();
   }
 
-  return { app, server, io, rooms, listRooms, sweep, store, idle, shutdown, houseId, getSettings: () => settings, getBots: () => botCfg,
+  return { app, server, io, rooms, listRooms, sweep, store, idle, shutdown, houseId, rateLimits: { loginFails, ipFails }, getSettings: () => settings, getBots: () => botCfg,
     addBot: (code) => { const r = rooms.get(code); return r ? addBot(r).then((m) => { update(r); return m; }) : null; } }; // addBot 只给测试用，玩家没有任何入口
 }
 
