@@ -528,9 +528,17 @@ export async function createApp(opts = {}) {
     const meIdx = (room) => room.members.findIndex((m) => m.token === socket.data.token && !m.left);
     const isHost = (room) => room.hostToken === socket.data.token;
     const fresh = async () => { const u = await store.getUser(uid); return u && !u.banned ? u : null; };
+    // 每个事件都经过 on()：客户端乱发参数（null、字符串……）或处理出错，只记日志，不会让整个服务器崩溃
+    const on = (ev, fn) => socket.on(ev, (...args) => {
+      try { const r = fn(...args); if (r && typeof r.then === "function") r.catch((e) => console.error(`socket 事件 ${ev} 出错`, e)); }
+      catch (e) { console.error(`socket 事件 ${ev} 出错`, e); }
+    });
+    const obj = (x) => (x && typeof x === "object" && !Array.isArray(x) ? x : {});
+    const fnAck = (f) => (typeof f === "function" ? f : () => {});
     const attach = (room, m) => { m.socketId = socket.id; m.connected = true; m.missedHands = 0; socket.data.code = room.code; socket.join(room.code); socket.leave("lobby"); };
 
-    socket.on("create", async (data = {}, ack = () => {}) => {
+    on("create", async (data, ack) => {
+      data = obj(data); ack = fnAck(ack);
       try {
         const u = await fresh(); if (!u) return ack({ ok: false, error: "账号不可用" });
         const cfg = parseCfg(data.cfg);
@@ -547,7 +555,8 @@ export async function createApp(opts = {}) {
       } catch (e) { console.error(e); ack({ ok: false, error: "服务器出错" }); }
     });
 
-    socket.on("join", async (data = {}, ack = () => {}) => {
+    on("join", async (data, ack) => {
+      data = obj(data); ack = fnAck(ack);
       try {
         const code = String(data.code || "").toUpperCase().trim();
         let room = rooms.get(code);
@@ -583,13 +592,14 @@ export async function createApp(opts = {}) {
       } catch (e) { console.error(e); ack({ ok: false, error: "服务器出错" }); }
     });
 
-    socket.on("start", () => {
+    on("start", () => {
       const room = roomOf(); if (!room || !isHost(room) || room.g) return;
       if (activeMembers(room).length < 2) return socket.emit("toast", "至少需要 2 名玩家，正在为你匹配…");
       startGame(room);
     });
 
-    socket.on("action", (a = {}) => {
+    on("action", (a) => {
+      a = obj(a);
       const room = roomOf(); if (!room || !betting(room.g)) return;
       const i = meIdx(room); if (i < 0 || room.g.current !== i) return;
       if (!["fold", "check", "call", "raise", "allin"].includes(a.type)) return;
@@ -601,8 +611,8 @@ export async function createApp(opts = {}) {
       doAction(room, a.type === "raise" ? { type: "raise", to: clampInt(a.to, L.raiseMin, L.raiseMax, L.raiseMin) } : { type: a.type });
     });
 
-    socket.on("rebuy", async (ack = () => {}) => {
-      if (typeof ack !== "function") ack = () => {};
+    on("rebuy", async (ack) => {
+      ack = fnAck(ack);
       const room = roomOf(); if (!room || !room.g) return ack({ ok: false });
       const i = meIdx(room); if (i < 0) return ack({ ok: false });
       const p = room.g.players[i]; const m = room.members[i];
@@ -617,25 +627,25 @@ export async function createApp(opts = {}) {
       ack({ ok: true }); update(room);
     });
 
-    socket.on("nextHand", () => { const room = roomOf(); if (room && isHost(room)) nextHand(room); });
-    socket.on("sitOut", (v) => {
+    on("nextHand", () => { const room = roomOf(); if (room && isHost(room)) nextHand(room); });
+    on("sitOut", (v) => {
       const room = roomOf(); if (!room || !room.g) return; const i = meIdx(room); if (i < 0) return;
       room.members[i].sitOutReq = !!v; if (!betting(room.g)) withSitOut(room); else if (v) room.g.players[i].sitOut = true;
       update(room);
     });
-    socket.on("leave", () => { const room = roomOf(); if (room) leave(room, socket.data.token); socket.data.code = null; });
+    on("leave", () => { const room = roomOf(); if (room) leave(room, socket.data.token); socket.data.code = null; });
 
-    socket.on("disconnect", () => {
+    on("disconnect", () => {
       userSockets.get(uid)?.delete(socket.id); if (userSockets.get(uid)?.size === 0) userSockets.delete(uid);
       const room = roomOf(); if (!room) return;
       const m = room.members.find((x) => x.socketId === socket.id);
       if (m) { m.connected = false; m.socketId = null; if (!humansOnline(room)) room.emptySince = Date.now(); update(room); }
     });
 
-    socket.on("adminWatch", () => { if (socket.data.isAdmin) socket.join("admins"); }); // 后台：实时收到新客服消息
-    socket.on("watchRooms", (ack) => { socket.join("lobby"); if (typeof ack === "function") ack(listRooms()); });
-    socket.on("unwatchRooms", () => socket.leave("lobby"));
-    socket.on("listRooms", (ack) => { if (typeof ack === "function") ack(listRooms()); });
+    on("adminWatch", () => { if (socket.data.isAdmin) socket.join("admins"); }); // 后台：实时收到新客服消息
+    on("watchRooms", (ack) => { socket.join("lobby"); if (typeof ack === "function") ack(listRooms()); });
+    on("unwatchRooms", () => socket.leave("lobby"));
+    on("listRooms", (ack) => { if (typeof ack === "function") ack(listRooms()); });
   });
 
   // ---------- 管理后台 API（只有庄家） ----------
@@ -841,5 +851,14 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
     if (stopping) return; stopping = true;
     console.log("正在关闭，返还桌上筹码…");
     try { await ctx.shutdown(); } finally { process.exit(0); }
+  });
+  // 兜底：Promise 错误只记日志；真正未捕获的异常说明状态可能已经不可靠，
+  // 先把桌上筹码全部返还到余额再退出（Render 会自动重启），而不是直接崩溃让桌上筹码丢失
+  process.on("unhandledRejection", (e) => console.error("未处理的 Promise 错误", e));
+  process.on("uncaughtException", async (e) => {
+    console.error("未捕获的异常，返还桌上筹码后重启", e);
+    if (stopping) return; stopping = true;
+    setTimeout(() => process.exit(1), 15000).unref();
+    try { await ctx.shutdown(); } catch (e2) { console.error("返还筹码失败", e2); } finally { process.exit(1); }
   });
 }
